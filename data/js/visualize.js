@@ -110,23 +110,19 @@ function getGridStyle() {
 
 // CHART UPDATES --------------------------------------------------------------
 
-const chartErrors = {}
-
-function showChartError(chartId, msg = null) {
-    // remove previous error
-    if (chartId in chartErrors) {
-        deleteStatus(chartErrors[chartId])
-        delete chartErrors[chartId]
-    }
-    if (msg !== null) {
-        chartErrors[chartId] = updateStatus(`ERROR: ${msg}`)
-    }
-}
-
 function showMissingDays(chartId, days, dataPerType) {
+    // subtle hint within the chart, the status is only used for global errors
     const missing = days.filter((_, i) => dataPerType.some(data => data[i] === null))
-    showChartError(chartId, missing.length === 0 ? null :
-        `Daten unvollst\u00e4ndig (${missing.length === 1 ? missing[0] : `${missing.length} Tage`})`)
+    const missingText = missing.length <= 3 ?
+        missing.map(day => formatDate(parseDate(day), 'month-day')).join(', ') : `${missing.length} Tage`
+    Chart.getChart(chartId).options.plugins.subtitle = {
+        display: missing.length > 0,
+        text: `Daten unvollst\u00e4ndig: ${missingText}`,
+        position: 'bottom',
+        align: 'end',
+        color: 'rgba(0, 0, 0, 0.4)',
+        font: {size: 11}
+    }
 }
 
 function hasData(dataPerDay) {
@@ -176,7 +172,10 @@ async function showLiveChart() {
             })
         )
     )
-    showChartError('liveChart', types.some(type => typesMap[type].data.y === null) ? 'Live-Daten unvollst\u00e4ndig' : null)
+    if (types.some(type => typesMap[type].data.y === null)) {
+        // entire data source is not available
+        updateStatus('ERROR: Live-Daten unvollst\u00e4ndig')
+    }
 
     const data = {
         labels: ["Produktion", "Verbrauch",
