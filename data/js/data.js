@@ -153,10 +153,20 @@ const fetchBalkon = limitConcurrency(async (requestDay, token) => await retry(as
     const json = await response.json();
     // errors are also reported with http status 200, but without data
     if (!Array.isArray(json.data)) {
-        throw new Error(`S-Miles returned no data for ${requestDay}: ${json.message}`)
+        const error = new Error(`S-Miles returned no data for ${requestDay}: ${json.message}`)
+        if (json.status === "3") {
+            // 'Query error.', usually permanent for the requested day
+            error.maxTries = 1
+        }
+        throw error
     }
     return json.data[0]?.data_list ?? []
-}), 4)
+}), 8)
+
+function isFinal(requestDay) {
+    // the last days might still be updated
+    return requestDay < getDay(-1)
+}
 
 async function retrieveDataBalkon(requestDay) {
     // only available from 2024-12-16
@@ -166,9 +176,14 @@ async function retrieveDataBalkon(requestDay) {
 
     const statusId = updateStatus(`Loading ${requestDay}..`)
     try {
-        const dataList = await fetchBalkon(requestDay, await getSmileToken())
+        const key = `balkon/${requestDay}`
+        const stored = isFinal(requestDay) ? await loadStored(key) : null
+        const dataList = stored ? JSON.parse(stored) : await fetchBalkon(requestDay, await getSmileToken())
         if (dataList.length === 0) {
             return getDummyData(requestDay)
+        }
+        if (!stored && isFinal(requestDay)) {
+            await saveStored(key, JSON.stringify(dataList.map(({date, pv_power}) => ({date, pv_power}))))
         }
         return dataList.map(element => ({
             x: `${requestDay} ${element.date}`,
@@ -179,22 +194,40 @@ async function retrieveDataBalkon(requestDay) {
     }
 }
 
+function getLoxoneUrl() {
+    // resolves the current address of the miniserver, fail fast if it is not reachable
+    return cached('loxoneUrl', async () =>
+        (await fetchRetry("https://dns.loxonecloud.com/504F94A0FD08", {redirect: 'follow'}, 1, 6000)).url
+    )
+}
+
+async function fetchDach(requestMonth) {
+    const [credentials, loxoneUrl] = await Promise.all([getCredentials(), getLoxoneUrl()])
+
+    // fetch data from real url
+    const url = `${loxoneUrl}stats/18cefec1-017c-47f3-ffffed57184a04d2.${requestMonth.replace('-', '')}.xml`
+    const headers = new Headers({
+        'Authorization': `Basic ${btoa(`${credentials.loxone.username}:${credentials.loxone.password}`)}`
+    });
+    try {
+        const response = await fetchRetry(url, {headers: headers}, 1);
+        return await response.text()
+    } catch (error) {
+        // address might have changed
+        promiseCache.delete('loxoneUrl')
+        throw error
+    }
+}
+
 async function retrieveDataDach(requestMonth) {
-    // init
-    const credentials = await getCredentials()
     const statusId = updateStatus(`Loading ${requestMonth}..`)
 
     try {
-        // call dns
-        const responseDNS = await fetchRetry("https://dns.loxonecloud.com/504F94A0FD08", {redirect: 'follow'})
-
-        // fetch data from real url
-        const url = `${responseDNS.url}stats/18cefec1-017c-47f3-ffffed57184a04d2.${requestMonth.replace('-', '')}.xml`
-        const headers = new Headers({
-            'Authorization': `Basic ${btoa(`${credentials.loxone.username}:${credentials.loxone.password}`)}`
-        });
-        const response = await fetchRetry(url, {headers: headers});
-        const xmlText = await response.text()
+        // months are final if their last day is
+        const isMonthFinal = isFinal(`${requestMonth}-31`)
+        const key = `dach/${requestMonth}`
+        const stored = isMonthFinal ? await loadStored(key) : null
+        const xmlText = stored ?? await fetchDach(requestMonth)
 
         // init data struct
         const rawData = {dach: {}, verbrauch: {}, bezug: {}}
@@ -221,6 +254,10 @@ async function retrieveDataDach(requestMonth) {
             rawData["dach"][date].push({x: T, y: parseFloat(entry.attributes["V"].nodeValue) * 1000})
             rawData["verbrauch"][date].push({x: T, y: parseFloat(entry.attributes["V2"].nodeValue) * 1000})
             rawData["bezug"][date].push({x: T, y: parseFloat(entry.attributes["V3"].nodeValue) * 1000})
+        }
+
+        if (!stored && isMonthFinal && xmlDoc.children.length > 0) {
+            await saveStored(key, xmlText)
         }
 
         return rawData

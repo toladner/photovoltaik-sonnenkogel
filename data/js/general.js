@@ -143,7 +143,7 @@ async function retry(fn, tries = 3) {
         try {
             return await fn()
         } catch (error) {
-            if (i >= tries || error.permanent) {
+            if (i >= Math.min(tries, error.maxTries ?? tries)) {
                 throw error
             }
             console.log(`[RETRY] ${error.message}, tries=${tries - i}`)
@@ -153,17 +153,48 @@ async function retry(fn, tries = 3) {
     }
 }
 
-async function fetchOk(url, params = {}) {
-    const response = await fetch(url, params)
+async function fetchOk(url, params = {}, timeout = 20000) {
+    // abort if the server does not start to answer in time
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(new Error(`Timeout for '${url}'`)), timeout)
+    let response;
+    try {
+        response = await fetch(url, {...params, signal: controller.signal})
+    } finally {
+        clearTimeout(timer)
+    }
     if (!response.ok) {
         const error = new Error(`HTTP ${response.status} for '${url}'`)
         // retrying does not help for client errors, except timeouts and rate limits
-        error.permanent = response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)
+        if (response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)) {
+            error.maxTries = 0
+        }
         throw error
     }
     return response
 }
 
-async function fetchRetry(url, params = {}, tries = 3) {
-    return await retry(() => fetchOk(url, params), tries)
+async function fetchRetry(url, params = {}, tries = 3, timeout = undefined) {
+    return await retry(() => fetchOk(url, params, timeout), tries)
+}
+
+// data of past days does not change anymore, keep it in the browser across visits
+const STORAGE_NAME = 'photovoltaik-v1'
+
+async function loadStored(key) {
+    try {
+        const response = await (await caches.open(STORAGE_NAME)).match(`./stored/${key}`)
+        return response ? await response.text() : null
+    } catch (error) {
+        // storage is optional, e.g., not available in private windows
+        return null
+    }
+}
+
+async function saveStored(key, text) {
+    try {
+        await (await caches.open(STORAGE_NAME)).put(`./stored/${key}`, new Response(text))
+    } catch (error) {
+        console.log(`[STORAGE] Unable to store ${key}: ${error.message}`)
+    }
 }
