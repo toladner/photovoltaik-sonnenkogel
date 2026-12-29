@@ -25,7 +25,10 @@ function overwritePlaceHolder(groupId, elementId, value, unit = 'W?') {
 
     // write into element
     const element = document.querySelector(`#${groupId} #${elementId}`)
-    if (typeof value === "string" && value.includes(':')) {
+    if (value === null) {
+        // not available
+        element.innerText = '-'
+    } else if (typeof value === "string" && value.includes(':')) {
         // likely a date
         element.innerText = value
     } else {
@@ -81,11 +84,9 @@ function getTimeDatasetObject(type, data) {
     return dataset
 }
 
-function getLegendSorting(a, b, data) {
-    if (typeof a === "undefined" || typeof b === "undefined") {
-        return 0
-    }
-    return (a, b, data) => plotData[a.text.toLowerCase()].legendOrder - plotData[b.text.toLowerCase()].legendOrder
+function getLegendSorting() {
+    const getOrder = item => Object.values(plotData).find(plot => plot.name === item.text).legendOrder
+    return (a, b) => getOrder(a) - getOrder(b)
 }
 
 function getAspectRatio(format = "short") {
@@ -105,6 +106,47 @@ function getGridStyle() {
             return 'rgba(0, 0, 0, 0.1)'; // default grid line color
         },
     }
+}
+
+// CHART UPDATES --------------------------------------------------------------
+
+const chartErrors = {}
+
+function showChartError(chartId, msg = null) {
+    // remove previous error
+    if (chartId in chartErrors) {
+        deleteStatus(chartErrors[chartId])
+        delete chartErrors[chartId]
+    }
+    if (msg !== null) {
+        chartErrors[chartId] = updateStatus(`ERROR: ${msg}`)
+    }
+}
+
+function showMissingDays(chartId, days, dataPerType) {
+    const missing = days.filter((_, i) => dataPerType.some(data => data[i] === null))
+    showChartError(chartId, missing.length === 0 ? null :
+        `Daten unvollst\u00e4ndig (${missing.length === 1 ? missing[0] : `${missing.length} Tage`})`)
+}
+
+function hasData(dataPerDay) {
+    return dataPerDay.some(data => data !== null)
+}
+
+function setChartData(chart, datasets) {
+    if (chart.data.datasets.length > 0) {
+        // correctly set visible/hidden labels
+        datasets.forEach((dataset, i) => dataset.hidden = !chart.isDatasetVisible(i))
+    }
+    chart.data = {labels: [], datasets: datasets};
+}
+
+const latestUpdates = {}
+
+function startUpdate(chartId) {
+    // returned function tells whether a newer update was started in the meantime
+    const id = latestUpdates[chartId] = (latestUpdates[chartId] ?? 0) + 1
+    return () => latestUpdates[chartId] !== id
 }
 
 // CHARTS ---------------------------------------------------------------------
@@ -128,9 +170,13 @@ async function showLiveChart() {
     // retrieve data
     await Promise.all(
         types.map(async type =>
-            typesMap[type].data = await getLastData(type)
+            typesMap[type].data = await getLastData(type).catch(error => {
+                console.error(`[DATA] ${type} - ${error.message}`)
+                return {x: null, y: null}
+            })
         )
     )
+    showChartError('liveChart', types.some(type => typesMap[type].data.y === null) ? 'Live-Daten unvollst\u00e4ndig' : null)
 
     const data = {
         labels: ["Produktion", "Verbrauch",
@@ -247,22 +293,12 @@ async function updateTodayData(date) {
 
     // gather data
     const types = ['balkon', 'dach', 'verbrauchReal', 'bezugReal', 'einspeisung', 'bezug']
-    const data = {
-        labels: [],
-        datasets:
-            (await Promise.all(
-                types.map(async (type) => {
-                        return getTimeDatasetObject(type, await getData(type, date))
-                    }
-                )))
-    };
+    const dataPerType = await Promise.all(types.map(type => getDataOfDays(type, [date])))
+    showMissingDays(chartId, [date], dataPerType)
+
     // update chart
-    let chart = Chart.getChart(chartId);
-    if (chart.data.datasets.length > 0) {
-        // correctly set visible/hidden labels
-        range(chart.data.datasets.length - 1).forEach(i => data.datasets[i].hidden = !chart._metasets[i].visible)
-    }
-    chart.data = data;
+    const chart = Chart.getChart(chartId);
+    setChartData(chart, types.map((type, i) => getTimeDatasetObject(type, dataPerType[i][0] ?? [])))
     chart.options.scales.x.min = `${date} 06:00`
     chart.options.scales.x.max = `${date} 22:00`
     chart.update('none'); // no animation
@@ -273,14 +309,14 @@ async function updateTodayData(date) {
     document.querySelector(`#todayData #headline`)
         .innerText = date === getDay(0) ?
         "Heute" : date === getDay(-1) ?
-            "Gestern" : formatDate(new Date(date), 'month-day');
-    document.getElementById('todayPicker').value = todayDate;
+            "Gestern" : formatDate(parseDate(date), 'month-day');
+    document.getElementById('todayPicker').value = date;
     types.forEach(
-        type =>
+        (type, i) =>
             overwritePlaceHolder(
                 'todayData',
                 type,
-                integrateData(data.datasets[types.indexOf(type)].data), 'kWh'
+                dataPerType[i][0] && integrateData(dataPerType[i][0]), 'kWh'
             )
     )
     // enable buttons
@@ -294,9 +330,9 @@ async function updateToday(which) {
     // compute desired date
     const nextDate = (which === 'picker') ?
         document.getElementById('todayPicker').value :
-        getDay((which === 'prev') ? -1 : +1, 'iso', new Date(todayDate));
+        getDay((which === 'prev') ? -1 : +1, 'iso', parseDate(todayDate));
 
-    if (nextDate !== todayDate && new Date(nextDate).getTime() <= new Date().getTime()) {
+    if (nextDate && nextDate !== todayDate && nextDate <= getDay(0)) {
         // update if required
         await updateTodayData(nextDate)
         todayDate = nextDate;
@@ -338,18 +374,18 @@ async function showWeekChart() {
                         },
                         mode: 'x',
                         onZoom: ({chart}) => {
-                            updateWeekData(chart.scales.x.min, chart.scales.x.max)
+                            updateWeekDataDebounced(chart.scales.x.min, chart.scales.x.max)
                         }
                     },
                     pan: {
                         enabled: true,
                         mode: 'x',
                         onPan: ({chart}) => {
-                            updateWeekData(chart.scales.x.min, chart.scales.x.max)
+                            updateWeekDataDebounced(chart.scales.x.min, chart.scales.x.max)
                         }
                     },
                     limits: {
-                        x: {max: getEndOfDate(new Date())}
+                        x: {max: getEndOfDate(new Date()).getTime()}
                     }
                 },
                 legend: {
@@ -388,48 +424,39 @@ async function showWeekChart() {
 
 }
 
+// zooming and panning triggers many events
+const updateWeekDataDebounced = debounce((dateFrom, dateTo) => updateWeekData(dateFrom, dateTo), 250)
+
 async function updateWeekData(dateFrom, dateTo) {
     const chartId = 'weekChart'
     const types = ['balkon', 'dach', 'verbrauchReal', 'bezugReal', 'einspeisung', 'bezug']
 
-    // gather dates
-    dateFrom = new Date(dateFrom)
-    dateTo = new Date(dateTo)
-    const dateArray = getDateArray(dateFrom, dateTo)
-
     // gather data
-    const data = {
-        labels: [],
-        datasets:
-            await Promise.all(
-                types.map(async (type) => {
-                        return getTimeDatasetObject(
-                            type,
-                            await Promise.all(dateArray.map(date => getData(type, formatDate(date))))
-                                .then(results => results.flat()))
-                    }
-                )
-            )
-    };
-
-    let chart = Chart.getChart(chartId);
-    if (chart.data.datasets.length > 0) {
-        // correctly set visible/hidden labels
-        range(chart.data.datasets.length - 1).forEach(i => data.datasets[i].hidden = !chart._metasets[i].visible)
+    const isOutdated = startUpdate(chartId)
+    const days = getDayArray(dateFrom, dateTo)
+    const dataPerType = await Promise.all(types.map(type => getDataOfDays(type, days)))
+    if (isOutdated()) {
+        return
     }
-    chart.data = data;
+    showMissingDays(chartId, days, dataPerType)
+
+    // update chart
+    const chart = Chart.getChart(chartId);
+    setChartData(chart, types.map((type, i) =>
+        getTimeDatasetObject(type, dataPerType[i].flatMap(data => data ?? []))
+    ))
     chart.update('none'); // no animation
 
     // update placeholders
     removePlaceholder(document.getElementById(chartId).parentElement)
     // update statistics
-    document.querySelector('#weekData #headline').innerText = `${dateArray.length} Tage`
+    document.querySelector('#weekData #headline').innerText = `${days.length} Tage`
     types.forEach(
-        type =>
+        (type, i) =>
             overwritePlaceHolder(
                 'weekData',
                 type,
-                integrateData(data.datasets[types.indexOf(type)].data), 'kWh'
+                hasData(dataPerType[i]) ? integrateData(chart.data.datasets[i].data) : null, 'kWh'
             )
     )
 }
@@ -438,8 +465,6 @@ async function updateWeekData(dateFrom, dateTo) {
 
 async function showMonthData() {
     logSection('[CHART] Showing Month..')
-    const N = 30;
-    const days = range(-(N - 1), 0);
 
     // plot chart
     const chartId = 'monthChart';
@@ -483,18 +508,18 @@ async function showMonthData() {
                             },
                             mode: 'x',
                             onZoom: ({chart}) => {
-                                updateMonthData(chart.scales.x.min, chart.scales.x.max)
+                                updateMonthDataDebounced(chart.scales.x.min, chart.scales.x.max)
                             }
                         },
                         pan: {
                             enabled: true,
                             mode: 'x',
                             onPan: ({chart}) => {
-                                updateMonthData(chart.scales.x.min, chart.scales.x.max)
+                                updateMonthDataDebounced(chart.scales.x.min, chart.scales.x.max)
                             }
                         },
                         limits: {
-                            x: {max: getEndOfDate(new Date())}
+                            x: {max: getEndOfDate(new Date()).getTime()}
                         }
                     },
                     legend: {
@@ -506,49 +531,45 @@ async function showMonthData() {
             }
         }
     )
-    await updateMonthData(getDay(-29), getDay(1))
+    await updateMonthData(getDay(-29), getDay(0))
 }
+
+// zooming and panning triggers many events
+const updateMonthDataDebounced = debounce((dateFrom, dateTo) => updateMonthData(dateFrom, dateTo), 250)
 
 async function updateMonthData(dateFrom, dateTo) {
     const chartId = 'monthChart'
     const types = ['balkon', 'dach', 'verbrauchReal', 'bezugReal', 'einspeisung', 'bezug']
 
-    // gather dates
-    dateFrom = new Date(dateFrom)
-    dateTo = new Date(dateTo)
-    const dateArray = getDateArray(dateFrom, dateTo)
-
-    const data = {
-        labels: [],
-        datasets:
-            await Promise.all(types.map(async type =>
-                getTimeDatasetObject(type,
-                    (await Promise.all(dateArray.map(date => getData(type, formatDate(date)))))
-                        .map(data_i => {
-                            return {x: `${formatDate(new Date(data_i[data_i.length - 1].x))} 00:00`, y: integrateData(data_i)}
-                        })
-                ))
-            )
-    };
-
-    let chart = Chart.getChart(chartId);
-    if (chart.data.datasets.length > 0) {
-        // correctly set visible/hidden labels
-        range(chart.data.datasets.length - 1).forEach(i => data.datasets[i].hidden = !chart._metasets[i].visible)
+    // gather data
+    const isOutdated = startUpdate(chartId)
+    const days = getDayArray(dateFrom, dateTo)
+    const dataPerType = await Promise.all(types.map(type => getDataOfDays(type, days)))
+    if (isOutdated()) {
+        return
     }
-    chart.data = data;
+    showMissingDays(chartId, days, dataPerType)
+
+    // update chart
+    const chart = Chart.getChart(chartId);
+    setChartData(chart, types.map((type, i) =>
+        getTimeDatasetObject(type, dataPerType[i].map((data, j) => ({
+            x: `${days[j]} 00:00`,
+            y: data && integrateData(data)
+        })))
+    ))
     chart.update('none'); // no animation
 
     // update placeholders
     removePlaceholder(document.getElementById(chartId).parentElement)
     // update statistics
-    document.querySelector('#monthData #headline').innerText = `${dateArray.length} Tage`
+    document.querySelector('#monthData #headline').innerText = `${days.length} Tage`
     types.forEach(
-        type =>
+        (type, i) =>
             overwritePlaceHolder(
                 'monthData',
                 type,
-                (data.datasets[types.indexOf(type)].data).reduce((acc, data_i) => acc + data_i.y, 0),
+                hasData(dataPerType[i]) ? chart.data.datasets[i].data.reduce((acc, data_i) => acc + data_i.y, 0) : null,
                 'kWh'
             )
     )
@@ -567,20 +588,22 @@ async function showCharts() {
     Chart.defaults.font.lineHeight = 1.5
 
     logSection('[CHART] Starting..')                     // Start:
-    getCredentials()                                          // 1. Credentials
-        .then(value => showLiveChart()                 // 2. Live
-            .then(value => showTodayChart()             // 3. Today
-                .then(value => showWeekChart()          // 4. Week
-                    .then(value => showMonthData()      // 5. Month
-                        .then(value => {                // Done!
-                            logSection('[CHART] Completed.')
-                            logSection('')
-                        }))
-                )
-            )
-        )
+    try {
+        await getCredentials()                          // 1. Credentials
+    } catch (error) {
+        console.error(error)
+        updateStatus(`ERROR: Login fehlgeschlagen. ${error.message}`)
+        return
+    }
+    // shared requests are only sent once, a slow source delays all charts just once
+    await Promise.all([
+        showLiveChart(),                                // 2. Live
+        showTodayChart(),                               // 3. Today
+        showWeekChart(),                                // 4. Week
+        showMonthData()                                 // 5. Month
+    ])
+    logSection('[CHART] Completed.')                    // Done!
+    logSection('')
 }
 
 showCharts()
-
-

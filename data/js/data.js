@@ -1,39 +1,16 @@
-const DATA = {dach: {}, balkon: {}, verbrauch: {}, verbrauchReal: {}, bezugReal: {}, einspeisung: {}, bezug: {}}
-
-async function sleep(ms) {
-    await new Promise(r => setTimeout(r, ms));
+function prepareBalkonData(data) {
+    return data.map(item => ({
+        x: new Date(item.x),
+        y: item.y
+    })).sort((a, b) => a.x - b.x);
 }
 
-function getRequest(type, requestDay) {
-    return (["balkon", "einspeisung", "bezugReal"].indexOf(type) > -1) ? requestDay : requestDay.substring(0, 7);
-}
-
-function isDataRetrieved(type, requestDay) {
-    return getRequest(type, requestDay) in DATA[type];
-}
-
-async function isDataAvailable(type, requestDay) {
-    // build request
-    let request = getRequest(type, requestDay)
-
-    // wait until data is available
-    while (!(DATA[type][request].available)) {
-        console.log(`[DATA] ${type} (${request}) - Awaiting availability..`)
-        await sleep(1000)
-    }
-}
-
-function getNearestBalkonData(data, timestamp) {
+function getNearestBalkonData(cleanData, timestamp) {
+    // expects data from prepareBalkonData
     // Return 0 if the data array is empty
-    if (!data || data.length === 0) {
+    if (cleanData.length === 0) {
         return 0;
     }
-
-    // Clean and prepare data
-    const cleanData = data.map(item => ({
-        x: new Date(item.x),
-        y: parseFloat(item.y)
-    })).sort((a, b) => a.x - b.x);
 
     // Convert target timestamp to Date object
     const targetTime = new Date(timestamp);
@@ -100,116 +77,65 @@ function getNearestBalkonData(data, timestamp) {
     return interpolatedValue;
 }
 
-async function getData(type, requestDay) {
-    // check if data is available
-    if (isDataRetrieved(type, requestDay)) {
-        // wait for data to become available
-        await isDataAvailable(type, requestDay)
-
-        // return requested data
-        try {
-            return DATA[type][requestDay].value;
-        } catch (e) {
-            // usually happens for future dates
-            console.log(`[ERROR] Unable to return DATA for type=${type} and day=${requestDay}: ${e.message}`)
-            // returning 0 for these
-            return [{x: requestDay, y: 0}]
-        }
-    }
-
-    console.log(`[DATA] ${type} (${requestDay}) - Requesting data..`)
-
-    // retrieve data
-    if (type === "balkon") {
-        // make requested day unavailable
-        DATA[type][requestDay] = {available: false};
-        // retrieve balkon data
-        const rawData = await retrieveDataBalkon(requestDay)
-        // save data
-        DATA[type][requestDay] = {value: rawData, available: true};
-
-    } else if (type === "einspeisung") {
-        // make requested day unavailable
-        DATA[type][requestDay] = {available: false};
-        // request bezug data
-        const bezugData = await getData('bezug', requestDay)
-        // only count negative numbers
-        const rawData = bezugData.map(data_i => {
-            return {x: data_i.x, y: -Math.min(0, data_i.y)}
-        })
-        // save data
-        DATA[type][requestDay] = {value: rawData, available: true};
-
-    } else if (type === "bezugReal") {
-        // make requested day unavailable
-        DATA[type][requestDay] = {available: false};
-        // request bezug data
-        const bezugData = await getData('bezug', requestDay)
-        // only count negative numbers
-        const rawData = bezugData.map(data_i => {
-            return {x: data_i.x, y: Math.max(0, data_i.y)}
-        })
-        // save data
-        DATA[type][requestDay] = {value: rawData, available: true};
-    } else if (type === "verbrauchReal") {
-        // make requested day unavailable
-        DATA[type][requestDay] = {available: false};
-        // request all required data data
-        const verbrauchData = await getData('bezug', requestDay)
-        const dachData = await getData('dach', requestDay)
-        const balkonData = await getData('balkon', requestDay)
-
-        // compute real verbrauch
-        const rawData = range(verbrauchData.length-1)
-            .map(i => {return {
-                x: verbrauchData[i].x,
-                y: Math.max(0, dachData[i].y + getNearestBalkonData(balkonData, verbrauchData[i].x) + verbrauchData[i].y)
-            }})
-        // save data
-        DATA[type][requestDay] = {value: rawData, available: true};
-
-    } else {
-        // make requested day/month unavailable
-        const requestMonth = requestDay.substring(0, 7);
-        const types = ["dach", "bezug", "verbrauch"]
-        for (let i = 0; i < types.length; i++) {
-            DATA[types[i]][requestMonth] = {available: false};
-        }
-        // retrieve data
-        const rawData = await retrieveDataDach(requestMonth);
-        // store retrieved data in DATA
-        types.forEach(type => {
-            // gather data per day
-            const entries = rawData[type]
-            Object.keys(entries)
-                // filter not-requested days (e.g., '2025-01-01 00:00:00' for requested '2024-12')
-                .filter(day_i => day_i.includes(requestMonth))
-                // save each day
-                .forEach((day_i) => DATA[type][day_i] = {value: entries[day_i]})
-            DATA[type][requestMonth] = {available: true};
-        })
-    }
-
-    return DATA[type][requestDay].value
+function getData(type, requestDay) {
+    return cached(`${type} ${requestDay}`, () => loadData(type, requestDay))
 }
 
-function getDummyData(requestDate) {
-    return [{x: `${formatDate(requestDate)} 00:00`, y: 0}]
+async function loadData(type, requestDay) {
+    switch (type) {
+        case "balkon":
+            return await retrieveDataBalkon(requestDay)
+
+        case "einspeisung":
+            // only count negative numbers
+            return (await getData('bezug', requestDay))
+                .map(data_i => ({x: data_i.x, y: Math.max(0, -data_i.y)}))
+
+        case "bezugReal":
+            // only count positive numbers
+            return (await getData('bezug', requestDay))
+                .map(data_i => ({x: data_i.x, y: Math.max(0, data_i.y)}))
+
+        case "verbrauchReal": {
+            // compute real verbrauch
+            const [bezugData, dachData, balkonData] = await Promise.all(
+                ['bezug', 'dach', 'balkon'].map(type_i => getData(type_i, requestDay))
+            )
+            const cleanBalkonData = prepareBalkonData(balkonData)
+            return bezugData.map((data_i, i) => ({
+                x: data_i.x,
+                y: Math.max(0, dachData[i].y + getNearestBalkonData(cleanBalkonData, data_i.x) + data_i.y)
+            }))
+        }
+
+        default: {
+            // dach, bezug, verbrauch are retrieved together for the entire month
+            const requestMonth = requestDay.substring(0, 7);
+            const rawData = await cached(`month ${requestMonth}`, () => retrieveDataDach(requestMonth))
+            return rawData[type][requestDay] ?? getDummyData(requestDay)
+        }
+    }
 }
 
-async function retrieveDataBalkon(requestDay) {
-    // only available from 2024-12-16
-    const firstDate = new Date('2024-12-16')
-    const requestDate = new Date(requestDay)
-    if (firstDate.getTime() > requestDate.getTime()) {
-        return getDummyData(requestDate)
-    }
+async function getDataOfDays(type, days) {
+    // a failed day must not prevent the others from being shown, its data is null
+    const results = await Promise.allSettled(days.map(day => getData(type, day)))
+    return results.map((result, i) => {
+        if (result.status === 'fulfilled') {
+            return result.value
+        }
+        console.error(`[DATA] ${type} (${days[i]}) - ${result.reason.message}`)
+        return null
+    })
+}
 
-    // init
-    const credentials = await getCredentials()
-    const statusId = updateStatus(`Loading ${requestDay}..`)
+function getDummyData(requestDay) {
+    return [{x: `${requestDay} 00:00`, y: 0}]
+}
 
-    const response = await fetchRetry("https://neapi.hoymiles.com/pvm-report/api/0/station/report/select_power_by_station", {
+// limit parallel requests, a month requires one request per day
+const fetchBalkon = limitConcurrency(async (requestDay, token) => await retry(async () => {
+    const response = await fetchOk("https://neapi.hoymiles.com/pvm-report/api/0/station/report/select_power_by_station", {
         method: "POST",
         body: JSON.stringify({
             sid_list: [7446940],
@@ -221,22 +147,36 @@ async function retrieveDataBalkon(requestDay) {
         }),
         headers: {
             "Content-type": "application/json; charset=UTF-8",
-            "authorization": credentials.smile.token
+            "authorization": token
         }
     })
     const json = await response.json();
-    let rawData = json.data[0].data_list.map(element => {
-        return {
-            x: `${requestDay} ${element.date}`,
-            y: element.pv_power
-        }
-    })
-    if (rawData.length === 0) {
-        rawData = getDummyData(requestDate)
+    // errors are also reported with http status 200, but without data
+    if (!Array.isArray(json.data)) {
+        throw new Error(`S-Miles returned no data for ${requestDay}: ${json.message}`)
+    }
+    return json.data[0]?.data_list ?? []
+}), 4)
+
+async function retrieveDataBalkon(requestDay) {
+    // only available from 2024-12-16
+    if (requestDay < '2024-12-16') {
+        return getDummyData(requestDay)
     }
 
-    deleteStatus(statusId)
-    return rawData
+    const statusId = updateStatus(`Loading ${requestDay}..`)
+    try {
+        const dataList = await fetchBalkon(requestDay, await getSmileToken())
+        if (dataList.length === 0) {
+            return getDummyData(requestDay)
+        }
+        return dataList.map(element => ({
+            x: `${requestDay} ${element.date}`,
+            y: parseFloat(element.pv_power) || 0
+        }))
+    } finally {
+        deleteStatus(statusId)
+    }
 }
 
 async function retrieveDataDach(requestMonth) {
@@ -244,46 +184,49 @@ async function retrieveDataDach(requestMonth) {
     const credentials = await getCredentials()
     const statusId = updateStatus(`Loading ${requestMonth}..`)
 
-    // call dns
-    const responseDNS = await fetchRetry("https://dns.loxonecloud.com/504F94A0FD08", {redirect: 'follow'})
+    try {
+        // call dns
+        const responseDNS = await fetchRetry("https://dns.loxonecloud.com/504F94A0FD08", {redirect: 'follow'})
 
-    // fetch data from real url
-    const url = `${responseDNS.url}stats/18cefec1-017c-47f3-ffffed57184a04d2.${requestMonth.replace('-', '')}.xml`
-    const headers = new Headers({
-        'Authorization': `Basic ${btoa(`${credentials.loxone.username}:${credentials.loxone.password}`)}`
-    });
-    const response = await fetchRetry(url, {headers: headers});
-    const xmlText = await response.text()
+        // fetch data from real url
+        const url = `${responseDNS.url}stats/18cefec1-017c-47f3-ffffed57184a04d2.${requestMonth.replace('-', '')}.xml`
+        const headers = new Headers({
+            'Authorization': `Basic ${btoa(`${credentials.loxone.username}:${credentials.loxone.password}`)}`
+        });
+        const response = await fetchRetry(url, {headers: headers});
+        const xmlText = await response.text()
 
-    // init data struct
-    const rawData = {dach: {}, verbrauch: {}, bezug: {}}
+        // init data struct
+        const rawData = {dach: {}, verbrauch: {}, bezug: {}}
 
-    // parse xml
-    const parser = new DOMParser();
-    const xmlDoc = parser.parseFromString(xmlText, "text/xml").children[0];
+        // parse xml
+        const parser = new DOMParser();
+        const xmlDoc = parser.parseFromString(xmlText, "text/xml").children[0];
 
-    // iterate through all entries
-    for (let i = 0; i < xmlDoc.children.length; i++) {
-        //read current entry
-        const entry = xmlDoc.children[i];
-        const T = entry.attributes["T"].nodeValue;
-        const date = T.substring(0, 10)
+        // iterate through all entries
+        for (let i = 0; i < xmlDoc.children.length; i++) {
+            //read current entry
+            const entry = xmlDoc.children[i];
+            const T = entry.attributes["T"].nodeValue;
+            const date = T.substring(0, 10)
 
-        // init structure if necessary
-        if (!(date in rawData["dach"])) {
-            rawData["dach"][date] = [];
-            rawData["verbrauch"][date] = [];
-            rawData["bezug"][date] = [];
+            // init structure if necessary
+            if (!(date in rawData["dach"])) {
+                rawData["dach"][date] = [];
+                rawData["verbrauch"][date] = [];
+                rawData["bezug"][date] = [];
+            }
+
+            // append entry
+            rawData["dach"][date].push({x: T, y: parseFloat(entry.attributes["V"].nodeValue) * 1000})
+            rawData["verbrauch"][date].push({x: T, y: parseFloat(entry.attributes["V2"].nodeValue) * 1000})
+            rawData["bezug"][date].push({x: T, y: parseFloat(entry.attributes["V3"].nodeValue) * 1000})
         }
 
-        // append entry
-        rawData["dach"][date].push({x: T, y: parseFloat(entry.attributes["V"].nodeValue) * 1000})
-        rawData["verbrauch"][date].push({x: T, y: parseFloat(entry.attributes["V2"].nodeValue) * 1000})
-        rawData["bezug"][date].push({x: T, y: parseFloat(entry.attributes["V3"].nodeValue) * 1000})
+        return rawData
+    } finally {
+        deleteStatus(statusId)
     }
-
-    deleteStatus(statusId)
-    return rawData
 }
 
 async function getLastData(type) {
@@ -296,23 +239,19 @@ function integrateData(data) {
     let area = 0;
 
     // iterate over all data points
+    let time = new Date(data[0]?.x).getTime()
     for (let i = 0; i < data.length - 1; i++) {
-        // extract data
-        const xDate = new Date(data[i].x);
-        const y = data[i].y;
-        const x1Date = new Date(data[i + 1].x);
-        const y1 = data[i + 1].y;
+        const time1 = new Date(data[i + 1].x).getTime()
 
         // compute difference in hours
-        const dx = (x1Date.getTime() - xDate.getTime()) / (1000 * 60 * 60)
+        const dx = (time1 - time) / (1000 * 60 * 60)
 
         // ignore data points with too large distances...
         if (dx <= 2) {
-            // compute area of trapezoid
-            const darea = (parseInt(y) + parseInt(y1)) * dx / 2 / 1000
-            // add to result
-            area += darea
+            // add area of trapezoid
+            area += (data[i].y + data[i + 1].y) * dx / 2 / 1000
         }
+        time = time1
     }
 
     return area

@@ -1,5 +1,5 @@
 // init statusManager
-statusManager = {maxId: 0, currId: 0, queuedIds: {}}
+const statusManager = {maxId: 0, currId: 0, queuedIds: {}}
 
 function updateStatus(msg, id = statusManager.maxId + 1) {
     // save status
@@ -7,12 +7,15 @@ function updateStatus(msg, id = statusManager.maxId + 1) {
     statusManager.currId = id;
     statusManager.maxId = Math.max(id, statusManager.maxId)
 
-    // determine color
-    const textClass = msg.includes('ERROR') ? 'text-danger' : 'text-secondary'
-
-    // display status
-    const spinner = "<div class=\"spinner-grow spinner-grow-sm\" role=\"status\"><span class=\"visually-hidden\">Loading...</span></div>"
-    document.getElementById('status').innerHTML = `<span class="${textClass}">${msg}&emsp;${spinner}</span>`
+    // display status (as text, messages may contain server responses)
+    const isError = msg.includes('ERROR')
+    const element = document.createElement('span')
+    element.className = isError ? 'text-danger' : 'text-secondary'
+    element.textContent = `${msg}\u2003`
+    if (!isError) {
+        element.insertAdjacentHTML('beforeend', "<div class=\"spinner-grow spinner-grow-sm\" role=\"status\"><span class=\"visually-hidden\">Loading...</span></div>")
+    }
+    document.getElementById('status').replaceChildren(element)
 
     return id
 }
@@ -39,17 +42,6 @@ function logSection(text) {
     console.log(`----\n${text}`)
 }
 
-function range(a, b = -1, step = 1) {
-    fromGiven = !(b === -1)
-    const from = fromGiven ? a : 0;
-    const to = fromGiven ? b : a;
-    return [...Array(Math.abs(Math.floor((to - from) / step)) + 1)].map((_, i) => from + i * step);
-}
-
-function zeros(n) {
-    return range(n).map(i => 0)
-}
-
 function getDay(deltaDay = 0, format = 'iso', today = new Date()) {
 
     // compute other day
@@ -65,8 +57,18 @@ function formatDate(date, format = "iso") {
         case "month-day":
             return date.toLocaleDateString('de-AT', {month: 'short', day: '2-digit', year: "2-digit"})
         default: // "iso"
-            return date.toISOString().slice(0, 10);
+            // use local time; toISOString() is in UTC and can return the previous day
+            return [
+                date.getFullYear(),
+                String(date.getMonth() + 1).padStart(2, '0'),
+                String(date.getDate()).padStart(2, '0')
+            ].join('-');
     }
+}
+
+function parseDate(date) {
+    // 'YYYY-MM-DD' alone would be parsed as UTC, enforce local time
+    return new Date(/^\d{4}-\d{2}-\d{2}$/.test(date) ? `${date}T00:00` : date)
 }
 
 function getEndOfDate(date) {
@@ -74,43 +76,94 @@ function getEndOfDate(date) {
     return date
 }
 
-function getDateArray(dateFrom, dateTo) {
-    var dateArray = [];
-    let dateCurrent = dateFrom
-    dateTo = getEndOfDate(dateTo)
-    while (dateCurrent.getTime() <= dateTo.getTime() + 1000) {
-        // add to array
-        dateArray.push(structuredClone(dateCurrent))
-
-        // add one day
+function getDayArray(dateFrom, dateTo) {
+    // returns all days (iso) between given dates, without future days
+    const lastDay = [formatDate(parseDate(dateTo)), getDay(0)].sort()[0]
+    const dayArray = [];
+    const dateCurrent = parseDate(dateFrom)
+    // noon is safe from daylight saving time shifts
+    dateCurrent.setHours(12, 0, 0, 0)
+    while (formatDate(dateCurrent) <= lastDay) {
+        dayArray.push(formatDate(dateCurrent))
         dateCurrent.setDate(dateCurrent.getDate() + 1);
     }
-    return dateArray
+    return dayArray
+}
+
+async function sleep(ms) {
+    await new Promise(r => setTimeout(r, ms));
+}
+
+function debounce(fn, ms) {
+    let timeout;
+    return (...args) => {
+        clearTimeout(timeout)
+        timeout = setTimeout(() => fn(...args), ms)
+    }
+}
+
+function limitConcurrency(fn, maxActive) {
+    // at most maxActive calls of fn run at the same time, others are queued
+    let active = 0;
+    const queue = [];
+    return async (...args) => {
+        if (active >= maxActive) {
+            // the finishing call hands over its slot
+            await new Promise(resolve => queue.push(resolve))
+        } else {
+            active++;
+        }
+        try {
+            return await fn(...args)
+        } finally {
+            if (queue.length > 0) {
+                queue.shift()()
+            } else {
+                active--;
+            }
+        }
+    }
+}
+
+const promiseCache = new Map();
+
+function cached(key, load) {
+    // concurrent requests share the same promise
+    if (!promiseCache.has(key)) {
+        const promise = load()
+        promiseCache.set(key, promise)
+        // forget failures such that they can be requested again
+        promise.catch(() => promiseCache.delete(key))
+    }
+    return promiseCache.get(key)
+}
+
+async function retry(fn, tries = 3) {
+    for (let i = 0; ; i++) {
+        try {
+            return await fn()
+        } catch (error) {
+            if (i >= tries || error.permanent) {
+                throw error
+            }
+            console.log(`[RETRY] ${error.message}, tries=${tries - i}`)
+            // wait 0.5s, 1s, 2s, ..
+            await sleep(500 * 2 ** i)
+        }
+    }
+}
+
+async function fetchOk(url, params = {}) {
+    const response = await fetch(url, params)
+    if (!response.ok) {
+        const error = new Error(`HTTP ${response.status} for '${url}'`)
+        // retrying does not help for client errors, except timeouts and rate limits
+        error.permanent = response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)
+        throw error
+    }
+    return response
 }
 
 async function fetchRetry(url, params = {}, tries = 3) {
-    // fetch
-    return await fetch(url, params)
-        .then(async response => {
-            // was fetch ok?
-            if (!response.ok) {
-                if (tries <= 0) {
-                    // out of tries
-                    throw new Error(await response.text())
-                } else {
-                    // retry
-                    tries -= 1;
-                    console.log(`[FETCH] Retry requesting url='${url}', tries=${tries}`)
-                    response = await fetchRetry(url, params, tries)
-                }
-            }
-            return response
-        })
-        .catch(async error => {
-            const msg = `ERROR: Loading '${url}'. ${await error.message}`
-            updateStatus(msg)
-            throw error
-        })
+    return await retry(() => fetchOk(url, params), tries)
 }
-
-
